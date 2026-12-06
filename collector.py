@@ -4,7 +4,7 @@
     [UI 스레드] ─start→ [작업 조정 스레드] ─start→ [HTTP 작업자 N개] ← 작업 목록을 하나씩 꺼내 처리
                                                     │ 응답 → 검증·행 튜플 변환
                                                     ▼
-                                    Queue(크기 제한) ─→ [DB 저장 스레드 1개] ─→ PostgreSQL
+                                    Queue(크기 제한) ─→ [DB 저장 스레드 1개] ─→ MySQL
                                                                  │ 진행 이벤트
     [UI 스레드] ←──────── events Queue (UI 가 after() 로 폴링) ←──┘
 
@@ -216,7 +216,7 @@ class CollectJob:
         try:
             repo.migrate_legacy(SPECS)  # 예전 이름(KRX 약어) 테이블이 있으면 데이터 그대로 새 이름으로
             repo.ensure_schema(SPEC_BY_ID[a] for a in o.api_ids)
-            log.info("PostgreSQL %s 연결: %s@%s:%s/%s", version, self._db.user, self._db.host, self._db.port,
+            log.info("MySQL %s 연결: %s@%s:%s/%s", version, self._db.user, self._db.host, self._db.port,
                      self._db.database)
             tasks, stats = self._plan(repo)
             self._total = len(tasks)
@@ -367,7 +367,7 @@ class CollectJob:
         for r in items:
             r.status, r.error = ERROR, f"DB: {e}"
         if is_connection_error(e):
-            self._abort(f"PostgreSQL 연결 오류: {e}")
+            self._abort(f"MySQL 연결 오류: {e}")
             return
         for r in items:
             log.error("[%s] %s DB 저장 실패: %s", r.task.spec.title, r.task.bas_dd, e)

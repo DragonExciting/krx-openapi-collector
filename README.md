@@ -1,15 +1,16 @@
 # KRX Open API Collector
 
-KRX 정보데이터시스템 [Open API](https://openapi.krx.co.kr)의 일별 시세 API 18종을 기간 단위로 수집해 로컬 PostgreSQL에 적재하는 Windows용 GUI 수집기.
+KRX 정보데이터시스템 [Open API](https://openapi.krx.co.kr)의 일별 시세 API 18종을 기간 단위로 수집해 로컬 MySQL에 적재하는 Windows용 GUI 수집기.
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-4169E1?logo=postgresql&logoColor=white)
+![MySQL](https://img.shields.io/badge/MySQL-8%2B-4479A1?logo=mysql&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-green)
 
 ## Features
 
 - **18개 API 수집**: 지수(KRX·KOSPI·KOSDAQ·채권·파생), 주식, ETF, 선물·옵션, 채권(국채전문·일반), 일반상품(석유·금·배출권)
-- **Multi-thread 수집**: HTTP worker N개와 공유 RateLimiter, 단일 DB writer로 구성해 batch upsert(`INSERT … ON CONFLICT DO UPDATE`)한다
+- **Multi-thread 수집**: HTTP worker N개와 공유 RateLimiter, 단일 DB writer로 구성해 batch upsert(`INSERT … ON DUPLICATE KEY UPDATE`)한다
 - **호출 절약**: 주말 제외, API별 데이터 제공 시작일 반영, 이미 적재한 날짜 skip, 401 API 자동 제외, 429·연속 실패 시 자동 중지
 - **엄격한 값 변환**: 자릿수 초과 시 `ROUND_HALF_UP`, 범위 초과 값은 해당 셀만 NULL 처리하고 경고 로그를 남긴다
 - **자동 스키마 동기화**: `specs.py`에 명세 한 줄을 추가하면 테이블 생성, GUI 체크박스, 수집까지 자동으로 반영된다
@@ -22,13 +23,11 @@ KRX 정보데이터시스템 [Open API](https://openapi.krx.co.kr)의 일별 시
 |---|---|
 | OS | Windows (DPAPI 사용) |
 | Python | 3.10+ (3.13에서 개발) |
-| DB | PostgreSQL (18에서 개발) |
+| DB | MySQL 8.0.19+ (26.7에서 개발) |
 | KRX | Open API 인증키와 **API별 이용신청 승인** |
 
 ```bash
-pip install requests "psycopg[binary]" openpyxl xlrd
-# MySQL → PostgreSQL 이관 도구를 쓸 때만
-pip install pymysql
+pip install pymysql cryptography requests openpyxl xlrd
 ```
 
 > KRX Open API는 인증키를 발급받은 뒤 **API마다 따로 이용신청을 하고 승인을 받아야** 호출할 수 있다. 승인되지 않은 API는 `401 Unauthorized API Call`을 반환하고, 수집기는 해당 API의 남은 날짜를 건너뛴다.
@@ -36,13 +35,13 @@ pip install pymysql
 ## Quick Start
 
 ```bash
-git clone https://github.com/<your-id>/KRX_OpenAPI.git
-cd KRX_OpenAPI
+git clone https://github.com/<your-id>/krx-openapi-collector.git
+cd krx-openapi-collector
 python app.py      # 콘솔에서 실행
 run.bat            # 콘솔 창 없이 실행 (pythonw)
 ```
 
-1. **연결**: KRX `AUTH_KEY`와 PostgreSQL 접속 정보(기본 `localhost:5432 / postgres / krx_db`)를 입력하고 `연결 테스트`를 누른다. DB가 없으면 새로 만든다.
+1. **연결**: KRX `AUTH_KEY`와 MySQL 접속 정보(기본 `localhost:3306 / root / krx_db`)를 입력하고 `연결 테스트`를 누른다. DB가 없으면 새로 만든다.
 2. **수집 기간**: 시작일과 종료일(`YYYY-MM-DD` 또는 `YYYYMMDD`)을 입력하거나 빠른 선택 버튼을 누른다. 당일 데이터는 다음 날 아침에 제공되므로 기본 종료일은 어제다.
 3. **수집 API**를 선택하고 `▶ 수집 시작`을 누른다. `■ 중지`를 누르면 이미 받은 데이터까지 저장하고 멈춘다.
 4. `DB 현황`을 누르면 테이블별 행 수와 기준일 범위를 볼 수 있다.
@@ -62,12 +61,11 @@ run.bat            # 콘솔 창 없이 실행 (pythonw)
 | `master_files.py` | KRX 전종목 기본정보 및 금융투자협회 파일 import |
 | `gui.py` | tkinter UI (이벤트 큐 polling) |
 | `config.py`, `secure.py` | 설정 저장, DPAPI 암호화 |
-| `migrate_mysql_to_pg.py` | MySQL → PostgreSQL 1회성 이관 도구 |
 
 ## Architecture
 
 ```
-UI thread ─▶ Job coordinator ─▶ HTTP workers ×N (공유 작업 목록) ─▶ Queue(bounded) ─▶ DB writer ×1 ─▶ PostgreSQL
+UI thread ─▶ Job coordinator ─▶ HTTP workers ×N (공유 작업 목록) ─▶ Queue(bounded) ─▶ DB writer ×1 ─▶ MySQL
     ▲                                                                                       │
     └──────────────────────────── Event Queue (after() 100ms polling) ◀────────────────────┘
 ```
@@ -131,7 +129,7 @@ UI thread ─▶ Job coordinator ─▶ HTTP workers ×N (공유 작업 목록) 
 
 ### 타입 및 변환 규칙
 
-| 종류 | PostgreSQL 타입 | 대상 |
+| 종류 | MySQL 타입 | 대상 |
 |---|---|---|
 | 가격 | `NUMERIC(24,6)` | 가격·지수·NAV·정산가·듀레이션 |
 | 비율 | `NUMERIC(16,6)` | 등락률·수익률·내재변동성. **% 단위 그대로** 저장한다(-0.49 = -0.49%) |
@@ -177,20 +175,6 @@ ApiSpec("분류/api_path", "table_name", "제목", fields, primary_keys, since=d
 - COMMENT와 보조 인덱스를 맞춘다.
 - 그 밖의 차이(타입 축소, 기본키 변경)는 경고만 남긴다.
 
-## MySQL → PostgreSQL Migration
-
-2026-11에 저장소를 MySQL에서 PostgreSQL 18로 옮겼다. `migrate_mysql_to_pg.py`는 그때 쓴 1회성 이관 도구다.
-
-```bash
-python migrate_mysql_to_pg.py            # 테이블 생성 → 대상 비우기 → COPY 적재 → 인덱스 생성 → 검증
-python migrate_mysql_to_pg.py --verify   # 검증만: 행 수, 기준일 min/max/count, 숫자 합계, 문자열 길이 합계 비교
-```
-
-| 대상 | 접속 정보 |
-|---|---|
-| 원본 MySQL | 환경변수 `MYSQL_HOST/PORT/USER/PASSWORD/DB` (기본 `localhost:3306 root krx_db`, 비밀번호가 없으면 입력을 받는다) |
-| 대상 PostgreSQL | `settings.json` 또는 환경변수 `PG_HOST/PORT/USER/PASSWORD/DB` |
-
 ## Security
 
 - `AUTH_KEY`와 DB 비밀번호는 Windows DPAPI(`CryptProtectData`)로 암호화해 `settings.json`에 저장한다. 같은 PC의 같은 Windows 계정에서만 복호화된다.
@@ -210,3 +194,10 @@ logs/
 - 이 프로젝트는 KRX와 관계없는 개인 프로젝트다.
 - 수집한 데이터의 저작권과 이용 조건은 KRX Open API 및 금융투자협회 약관을 따른다. 데이터 자체는 저장소에 포함하지 않는다.
 
+## License
+
+[MIT](LICENSE) © 2026 Yongik Jeon
+
+## 자세한 설명
+
+테이블·컬럼 매핑, 값 변환 규칙, 호출 절약 방식 등 자세한 내용은 [docs/README_상세.md](docs/README_상세.md)를 보세요.

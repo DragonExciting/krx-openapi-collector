@@ -45,7 +45,7 @@ _BIGINT_MIN, _BIGINT_MAX = -2 ** 63, 2 ** 63 - 1
 
 
 class Kind(Enum):
-    """필드 종류 → (PostgreSQL 타입, 전체 자릿수, 소수 자릿수)."""
+    """필드 종류 → (MySQL 타입, 전체 자릿수, 소수 자릿수)."""
     DATE = ("DATE", 0, 0)
     TEXT = ("VARCHAR", 0, 0)
     PRICE = ("DECIMAL(24,6)", 24, 6)  # 가격·지수·대비 (부호 있음)

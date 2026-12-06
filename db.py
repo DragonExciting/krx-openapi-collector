@@ -1,3 +1,13 @@
+"""
+MySQL(krx_db) 저장소.
+
+- 테이블: 이름은 specs.ApiSpec.table (예: stock_daily, 유가·코스닥 API 는 한 테이블을 market 으로 나눠 씀). 컬럼명은 FieldSpec.column
+- 저장: 다건 INSERT … AS _new ON DUPLICATE KEY UPDATE (MySQL 8.0.19+ 행 별칭, 이전 버전·MariaDB 는 VALUES())
+- 시각: loaded_at 은 DATETIME (TIMESTAMP 의 2038년 한계를 피함), 저장·갱신 때 자동으로 바뀜
+- 스키마 동기화: 새 컬럼 추가, 손실 없는 타입 확장, 설명(COMMENT) 정리, 보조 인덱스 정리. 기본키 차이는 경고만
+- 예전 이름 이전(migrate_legacy): sto_stk_bydd_trd·tdd_clsprc·bas_dd·updated_at 처럼 KRX 약어로 만든 테이블을
+  데이터 그대로 새 이름으로 바꾼다
+"""
 from __future__ import annotations
 
 import logging
@@ -6,45 +16,53 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Iterable
 
-import psycopg
+import pymysql
 
 from specs import ApiSpec
 
 log = logging.getLogger("krx")
 
-CHUNK_ROWS = 1000  # INSERT 문 하나에 넣는 행 수 (파라미터 수 65535 제한 안에서)
-_MAX_PARAMS = 65535
+CHUNK_ROWS = 1000  # INSERT 문 하나에 넣는 행 수
 
-DbError = psycopg.Error  # 호출자가 잡는 DB 오류의 기준 클래스
+DbError = pymysql.MySQLError  # 호출자가 잡는 DB 오류의 기준 클래스
+
+# 서버 연결 불가·끊김 오류 코드 (재시도해도 같은 연결로는 안 됨)
+_CONN_ERRORS = {2002, 2003, 2006, 2013, 2055, 1042, 1043, 1047, 1053, 1077, 1152, 1159, 1160, 1161}
 
 
 @dataclass(slots=True)
 class DbConfig:
     host: str = "localhost"
-    port: int = 5432
-    user: str = "postgres"
+    port: int = 3306
+    user: str = "root"
     password: str = ""
     database: str = "krx_db"
 
-    def connect(self, use_db: bool = True, autocommit: bool = False) -> psycopg.Connection:
-        return psycopg.connect(host=self.host, port=int(self.port), user=self.user, password=self.password,
-                               dbname=self.database if use_db else "postgres", autocommit=autocommit,
-                               connect_timeout=10, application_name="krx_collector",
-                               keepalives=1, keepalives_idle=60)
+    def connect(self, use_db: bool = True, autocommit: bool = False) -> pymysql.connections.Connection:
+        return pymysql.connect(host=self.host, port=int(self.port), user=self.user, password=self.password,
+                               database=self.database if use_db else None, charset="utf8mb4",
+                               autocommit=autocommit, connect_timeout=10, read_timeout=600, write_timeout=600)
 
 
-def server_version(conn: psycopg.Connection) -> str:
-    v = conn.info.server_version  # 예: 180001 → 18.1
-    return f"{v // 10000}.{v % 10000}" if v >= 100000 else str(v)
+def server_version(conn: pymysql.connections.Connection) -> str:
+    return str(conn.get_server_info())
+
+
+def _supports_row_alias(version: str) -> bool:
+    """INSERT … AS _new 행 별칭은 MySQL 8.0.19 부터 (MariaDB 는 없음)."""
+    if "mariadb" in version.lower():
+        return False
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    return bool(m) and tuple(map(int, m.groups())) >= (8, 0, 19)
 
 
 def is_connection_error(e: BaseException) -> bool:
     """서버 연결 불가/끊김 (재시도해도 같은 연결로는 안 되는 오류)."""
-    if isinstance(e, psycopg.InterfaceError):
+    if isinstance(e, pymysql.err.InterfaceError):
         return True
-    if isinstance(e, psycopg.OperationalError):
-        state = getattr(getattr(e, "diag", None), "sqlstate", None)
-        return state is None or state.startswith("08") or state in ("57P01", "57P02", "57P03")
+    if isinstance(e, pymysql.err.OperationalError):
+        code = e.args[0] if e.args else None
+        return code in _CONN_ERRORS
     return False
 
 
@@ -52,13 +70,11 @@ def ensure_database(cfg: DbConfig) -> str:
     """DB 가 없으면 만든다. 서버 버전 문자열 반환."""
     if not re.fullmatch(r"[A-Za-z0-9_]+", cfg.database):
         raise ValueError(f"DB 이름은 영문/숫자/_ 만 가능합니다: {cfg.database!r}")
-    conn = cfg.connect(use_db=False, autocommit=True)  # CREATE DATABASE 는 트랜잭션 밖에서
+    conn = cfg.connect(use_db=False, autocommit=True)
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (cfg.database,))
-            if cur.fetchone() is None:
-                cur.execute(f"CREATE DATABASE \"{cfg.database}\" ENCODING 'UTF8' TEMPLATE template0")
-                log.info("DB 생성: %s", cfg.database)
+            cur.execute(f"CREATE DATABASE IF NOT EXISTS `{cfg.database}` "
+                        "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
         return server_version(conn)
     finally:
         conn.close()
@@ -66,14 +82,14 @@ def ensure_database(cfg: DbConfig) -> str:
 
 # ── 테이블 정의 ──────────────────────────────────────────────────────
 def _q(s: str) -> str:
-    return s.replace("'", "''")
+    return s.replace("\\", "\\\\").replace("'", "''")
 
 
 def _norm_type(t: str) -> str:
-    """명세 타입 → 비교용 PostgreSQL 표기 (소문자)."""
+    """타입 비교용 표기 (소문자, 공백 없음). MySQL 8 은 bigint 표시 폭을 붙이지 않는다."""
     t = t.lower().replace(" ", "")
-    t = re.sub(r"^decimal", "numeric", t)
-    return {"datetime": "timestamp"}.get(t, t)
+    t = re.sub(r"^bigint\(\d+\)", "bigint", t)
+    return t
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,20 +98,20 @@ class _Column:
     type: str
     not_null: bool
     comment: str
-    default: str = ""
+    extra: str = ""
 
     @property
     def sql(self) -> str:
-        return (f"\"{self.name}\" {self.type} {'NOT NULL' if self.not_null else 'NULL'}"
-                f"{' DEFAULT ' + self.default if self.default else ''}")
+        return (f"`{self.name}` {self.type} {'NOT NULL' if self.not_null else 'NULL'}"
+                f"{' ' + self.extra if self.extra else ''} COMMENT '{_q(self.comment)}'")
 
     @property
-    def pg_type(self) -> str:
+    def my_type(self) -> str:
         return _norm_type(self.type)
 
 
-# PostgreSQL 에는 ON UPDATE CURRENT_TIMESTAMP 가 없어 upsert 의 DO UPDATE 에서 직접 갱신한다.
-_LOADED_AT = _Column("loaded_at", "TIMESTAMP(0)", True, "저장/갱신 시각", "CURRENT_TIMESTAMP")
+_LOADED_AT = _Column("loaded_at", "DATETIME", True, "저장/갱신 시각",
+                     "DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")
 _LEGACY_LOADED_AT = "updated_at"
 
 
@@ -107,34 +123,34 @@ def _columns(spec: ApiSpec) -> list[_Column]:
 
 def _secondary_index(spec: ApiSpec) -> tuple[str, tuple[str, ...]]:
     """보조 인덱스 (이름, 컬럼). 기본키는 (기준일, 종목…) 순 → 일자 범위 조회/적재에 유리하고,
-    종목별 시계열 조회는 (종목…, 기준일) 보조 인덱스가 맡는다. 종목기본정보는 기준일 인덱스.
-    PostgreSQL 인덱스 이름은 스키마 안에서 유일해야 하므로 테이블명을 붙인다."""
+    종목별 시계열 조회는 (종목…, 기준일) 보조 인덱스가 맡는다. 종목기본정보는 기준일 인덱스."""
     rest = tuple(c for c in spec.key_columns if c != spec.date_column)
     if spec.date_column in spec.key_columns and rest:
-        return f"ix_{spec.table}_{rest[0]}"[:63], (*rest, spec.date_column)
-    return f"ix_{spec.table}_{spec.date_column}"[:63], (spec.date_column,)
-
-
-def _pk_name(spec: ApiSpec) -> str:
-    return f"pk_{spec.table}"[:63]
+        return f"ix_{rest[0]}", (*rest, spec.date_column)
+    return f"ix_{spec.date_column}", (spec.date_column,)
 
 
 def create_table_sql(spec: ApiSpec) -> str:
+    name, cols = _secondary_index(spec)
     lines = [c.sql for c in _columns(spec)]
-    lines.append(f"CONSTRAINT \"{_pk_name(spec)}\" PRIMARY KEY ({', '.join(f'\"{c}\"' for c in spec.key_columns)})")
-    return f"CREATE TABLE IF NOT EXISTS \"{spec.table}\" (\n  " + ",\n  ".join(lines) + "\n)"
+    lines.append(f"PRIMARY KEY ({', '.join(f'`{c}`' for c in spec.key_columns)})")
+    lines.append(f"KEY `{name}` ({', '.join(f'`{c}`' for c in cols)})")
+    return (f"CREATE TABLE IF NOT EXISTS `{spec.table}` (\n  " + ",\n  ".join(lines) +
+            f"\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='{_q(spec.title)} ({spec.path})'")
 
 
 def _is_widening(old: str, new: str) -> bool:
     """기존 데이터를 잃지 않는 타입 변경인지 (old/new 는 _norm_type 형식)."""
-    if old == new or (old.startswith("timestamp") and new.startswith("timestamp")):
+    if old == new:
         return True
     o = re.fullmatch(r"varchar\((\d+)\)", old)
+    if o and new in ("text", "mediumtext"):
+        return True
     n = re.fullmatch(r"varchar\((\d+)\)", new)
     if o and n:
         return int(n[1]) >= int(o[1])
-    o = re.fullmatch(r"numeric\((\d+),(\d+)\)", old)
-    n = re.fullmatch(r"numeric\((\d+),(\d+)\)", new)
+    o = re.fullmatch(r"decimal\((\d+),(\d+)\)", old)
+    n = re.fullmatch(r"decimal\((\d+),(\d+)\)", new)
     if o and n:
         return int(n[2]) >= int(o[2]) and int(n[1]) - int(n[2]) >= int(o[1]) - int(o[2])
     return False
@@ -143,110 +159,69 @@ def _is_widening(old: str, new: str) -> bool:
 # ── 저장 SQL ─────────────────────────────────────────────────────────
 @dataclass(frozen=True, slots=True)
 class _UpsertSql:
-    head: str  # INSERT INTO "t" ("a", "b") VALUES
+    head: str  # INSERT INTO `t` (`a`, `b`) VALUES
     row: str   # (%s,%s)
-    tail: str  # ON CONFLICT (...) DO UPDATE SET ...
+    tail: str  # AS _new ON DUPLICATE KEY UPDATE ...
 
     def statement(self, n: int) -> str:
         return self.head + ",".join([self.row] * n) + self.tail
 
 
-def build_upsert(spec: ApiSpec) -> _UpsertSql:
+def build_upsert(spec: ApiSpec, alias: bool = True) -> _UpsertSql:
     cols = spec.columns
-    new = lambda c: f"EXCLUDED.\"{c}\""  # noqa: E731
-    cur = lambda c: f"\"{spec.table}\".\"{c}\""  # noqa: E731
+    new = (lambda c: f"_new.`{c}`") if alias else (lambda c: f"VALUES(`{c}`)")
+    cur = lambda c: f"`{spec.table}`.`{c}`"  # noqa: E731
     keys = set(spec.key_columns)
     upd = [c for c in cols if c not in keys]
     if spec.keep_latest:
-        # 종목당 1행: 더 최근(또는 같은) 기준일 데이터일 때만 덮어쓴다.
-        # PostgreSQL 의 SET 식은 모두 갱신 전 값을 보므로 순서는 상관없다.
+        # 종목당 1행: 더 최근(또는 같은) 기준일 데이터일 때만 덮어쓴다. MySQL 은 SET 을 왼쪽부터 적용하므로
+        # 기준일은 비교에 쓰인 뒤 마지막에 갱신한다. loaded_at 은 행 값이 바뀔 때만 ON UPDATE 로 갱신된다.
         d = spec.date_column
-        newer = f"{new(d)} >= {cur(d)}"
-        sets = [f"\"{c}\" = CASE WHEN {newer} THEN {new(c)} ELSE {cur(c)} END" for c in upd if c != d]
-        sets.append(f"\"{d}\" = GREATEST({cur(d)}, {new(d)})")
-        sets.append(f"\"{_LOADED_AT.name}\" = CASE WHEN {newer} THEN CURRENT_TIMESTAMP ELSE {cur(_LOADED_AT.name)} END")
+        sets = [f"`{c}` = IF({new(d)} >= {cur(d)}, {new(c)}, {cur(c)})" for c in upd if c != d]
+        sets.append(f"`{d}` = GREATEST({cur(d)}, {new(d)})")
     else:
-        sets = [f"\"{c}\" = {new(c)}" for c in upd] + [f"\"{_LOADED_AT.name}\" = CURRENT_TIMESTAMP"]
+        sets = [f"`{c}` = {new(c)}" for c in upd] or [f"`{cols[0]}` = `{cols[0]}`"]
     return _UpsertSql(
-        head=f"INSERT INTO \"{spec.table}\" ({', '.join(f'\"{c}\"' for c in cols)}) VALUES ",
+        head=f"INSERT INTO `{spec.table}` ({', '.join(f'`{c}`' for c in cols)}) VALUES ",
         row="(" + ",".join(["%s"] * len(cols)) + ")",
-        tail=(f" ON CONFLICT ({', '.join(f'\"{c}\"' for c in spec.key_columns)}) DO UPDATE SET "
-              + ", ".join(sets)),
+        tail=(" AS _new" if alias else "") + " ON DUPLICATE KEY UPDATE " + ", ".join(sets),
     )
-
-
-def _dedupe(spec: ApiSpec, rows: list[tuple]) -> list[tuple]:
-    """한 INSERT 안에 같은 기본키가 두 번 있으면 PostgreSQL ON CONFLICT 가 실패하므로 미리 하나만 남긴다.
-    MySQL ON DUPLICATE KEY 와 같은 결과: 마지막 행 (keep_latest 는 기준일이 가장 늦은 것 중 마지막)."""
-    key_of = spec._key_of
-    out: dict = {}
-    if spec.keep_latest:
-        pos = spec._bas_pos
-        for r in rows:
-            k = key_of(r)
-            old = out.get(k)
-            if old is None or r[pos] >= old[pos]:
-                out[k] = r
-    else:
-        for r in rows:
-            out[key_of(r)] = r
-    return list(out.values()) if len(out) != len(rows) else rows
 
 
 def _scope_sql(spec: ApiSpec) -> tuple[str, tuple]:
     """한 테이블을 여러 API 가 쓸 때(유가·코스닥 → stock_daily) 이 API 의 행만 고르는 조건."""
     if not spec.scope:
         return "", ()
-    return f" AND \"{spec.scope[0]}\" LIKE %s", (spec.scope[1],)
-
-
-_COLUMN_INFO_SQL = """
-SELECT a.attname,
-       format_type(a.atttypid, a.atttypmod),
-       a.attnotnull,
-       coalesce(col_description(a.attrelid, a.attnum), '')
-FROM pg_attribute a
-WHERE a.attrelid = to_regclass(quote_ident(%s)) AND a.attnum > 0 AND NOT a.attisdropped
-"""
-
-
-def _pg_type(formatted: str) -> str:
-    """format_type() 결과 → _norm_type 형식."""
-    t = formatted.lower()
-    t = t.replace("character varying", "varchar").replace("timestamp without time zone", "timestamp")
-    t = re.sub(r"^timestamp\((\d+)\) without time zone$", r"timestamp(\1)", t)
-    return t.replace(" ", "")
+    return f" AND `{spec.scope[0]}` LIKE %s", (spec.scope[1],)
 
 
 class Repository:
     def __init__(self, cfg: DbConfig):
         self.cfg = cfg
-        self.conn: psycopg.Connection | None = None
+        self.conn: pymysql.connections.Connection | None = None
         self._sql: dict[str, _UpsertSql] = {}
+        self._alias = True
 
     # ── 연결 ──
     def open(self) -> "Repository":
         self.conn = self.cfg.connect()
+        self._alias = _supports_row_alias(server_version(self.conn))
         return self
 
     def close(self):
         if self.conn is not None:
             try:
                 self.conn.close()
-            except psycopg.Error:
+            except DbError:
                 pass
             self.conn = None
 
     def ping(self):
         """연결이 끊겼으면 다시 연결한다 (트랜잭션 밖에서 호출)."""
-        if self.conn is not None and not self.conn.closed and not self.conn.broken:
-            try:
-                self.conn.execute("SELECT 1")
-                return
-            except psycopg.OperationalError:
-                self.close()
-        self.close()
-        self.conn = self.cfg.connect()
+        if self.conn is None:
+            self.open()
+            return
+        self.conn.ping(reconnect=True)
 
     def commit(self):
         self.conn.commit()
@@ -254,21 +229,22 @@ class Repository:
     def rollback(self):
         try:
             self.conn.rollback()
-        except psycopg.Error:
+        except DbError:
             pass
 
     # ── 스키마 ──
     @staticmethod
     def _tables(cur) -> set[str]:
-        cur.execute("SELECT table_name FROM information_schema.tables "
-                    "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'")
+        cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() "
+                    "AND table_type = 'BASE TABLE'")
         return {r[0].lower() for r in cur.fetchall()}
 
     @staticmethod
     def _column_info(cur, table: str) -> dict[str, tuple[str, bool, str]]:
         """컬럼명 → (타입, NOT NULL 여부, 설명)."""
-        cur.execute(_COLUMN_INFO_SQL, (table,))
-        return {n.lower(): (_pg_type(t), bool(nn), comment) for n, t, nn, comment in cur.fetchall()}
+        cur.execute("SELECT column_name, column_type, is_nullable, column_comment FROM information_schema.columns "
+                    "WHERE table_schema = DATABASE() AND table_name = %s", (table,))
+        return {n.lower(): (_norm_type(t), nullable == "NO", comment) for n, t, nullable, comment in cur.fetchall()}
 
     def migrate_legacy(self, specs: Iterable[ApiSpec]):
         """예전 이름(KRX 약어)으로 만든 테이블·컬럼을 새 이름으로 바꾼다 (데이터 유지). 인덱스 이름은 ensure_schema 가 맞춘다."""
@@ -277,7 +253,7 @@ class Repository:
             for spec in specs:
                 old = spec.legacy_table
                 if old in tables and spec.table not in tables:
-                    cur.execute(f"ALTER TABLE \"{old}\" RENAME TO \"{spec.table}\"")
+                    cur.execute(f"RENAME TABLE `{old}` TO `{spec.table}`")
                     tables = (tables - {old}) | {spec.table}
                     log.info("테이블 이름 변경: %s → %s", old, spec.table)
                 elif old in tables:
@@ -286,16 +262,20 @@ class Repository:
                     pairs = [(f.legacy_column, f.column) for f in spec.fields] + [(_LEGACY_LOADED_AT, _LOADED_AT.name)]
                     info = self._column_info(cur, spec.table)
                     renames = [(o, n) for o, n in pairs if o != n and o in info and n not in info]
-                    for o, n in renames:
-                        cur.execute(f"ALTER TABLE \"{spec.table}\" RENAME COLUMN \"{o}\" TO \"{n}\"")
                     if renames:
+                        cur.execute(f"ALTER TABLE `{spec.table}` "
+                                    + ", ".join(f"RENAME COLUMN `{o}` TO `{n}`" for o, n in renames))
                         log.info("[%s] 컬럼 이름 변경 %d개: %s", spec.table, len(renames),
                                  ", ".join(f"{o}→{n}" for o, n in renames))
         self.conn.commit()
 
     def ensure_schema(self, specs: Iterable[ApiSpec]):
+        done: set[str] = set()
         with self.conn.cursor() as cur:
             for spec in specs:
+                if spec.table in done:   # 한 테이블을 여러 API 가 쓰면 한 번만
+                    continue
+                done.add(spec.table)
                 cur.execute(create_table_sql(spec))
                 self._sync_table(cur, spec)
         self.conn.commit()
@@ -308,38 +288,30 @@ class Repository:
         empty = None
         for c in _columns(spec):
             if c.name not in existing:
-                cur.execute(f"ALTER TABLE \"{t}\" ADD COLUMN {c.sql}")
+                cur.execute(f"ALTER TABLE `{t}` ADD COLUMN {c.sql}")
                 log.info("[%s] 새 컬럼 추가: %s %s", t, c.name, c.type)
                 continue
             old_type, old_nn, _ = existing[c.name]
-            if (old_type, old_nn) == (c.pg_type, c.not_null):
+            if (old_type, old_nn) == (c.my_type, c.not_null):
+                continue
+            if c.name == _LOADED_AT.name:
                 continue
             if empty is None:
-                cur.execute(f"SELECT NOT EXISTS (SELECT 1 FROM \"{t}\")")
+                cur.execute(f"SELECT NOT EXISTS (SELECT 1 FROM `{t}`)")
                 empty = bool(cur.fetchone()[0])
-            if not (empty or _is_widening(old_type, c.pg_type)):
-                log.warning("[%s] 컬럼 %s 타입이 명세와 다릅니다 (DB %s, 명세 %s). 데이터 손실 우려로 자동 "
-                            "변경하지 않습니다.", t, c.name, old_type, c.type)
+            if not (empty or _is_widening(old_type, c.my_type)):
+                log.warning("[%s] 컬럼 %s 타입이 명세와 다릅니다 (DB %s, 명세 %s). 데이터 손실 우려로 자동 변경하지 않습니다.",
+                            t, c.name, old_type, c.type)
                 continue
-            cur.execute("SAVEPOINT sync_col")
             try:
-                if old_type != c.pg_type:
-                    cur.execute(f"ALTER TABLE \"{t}\" ALTER COLUMN \"{c.name}\" TYPE {c.type}")
-                if old_nn != c.not_null:
-                    cur.execute(f"ALTER TABLE \"{t}\" ALTER COLUMN \"{c.name}\" "
-                                f"{'SET' if c.not_null else 'DROP'} NOT NULL")
-                cur.execute("RELEASE SAVEPOINT sync_col")
-                log.info("[%s] 컬럼 변경: %s %s → %s%s", t, c.name, old_type, c.type,
-                         " NOT NULL" if c.not_null and not old_nn else "")
-            except psycopg.Error as e:
-                cur.execute("ROLLBACK TO SAVEPOINT sync_col")
+                cur.execute(f"ALTER TABLE `{t}` MODIFY COLUMN {c.sql}")
+                log.info("[%s] 컬럼 변경: %s %s → %s", t, c.name, old_type, c.type)
+            except DbError as e:
                 log.warning("[%s] 컬럼 %s 변경 실패 (%s → %s): %s", t, c.name, old_type, c.type, e)
         self._sync_comments(cur, spec)
         self._sync_index(cur, spec)
-        cur.execute("SELECT a.attname FROM pg_index i "
-                    "JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true "
-                    "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
-                    "WHERE i.indrelid = to_regclass(quote_ident(%s)) AND i.indisprimary ORDER BY k.ord", (t,))
+        cur.execute("SELECT column_name FROM information_schema.statistics WHERE table_schema = DATABASE() "
+                    "AND table_name = %s AND index_name = 'PRIMARY' ORDER BY seq_in_index", (t,))
         pk = tuple(r[0].lower() for r in cur.fetchall())
         if pk != spec.key_columns:
             log.warning("[%s] 기본키가 명세와 다릅니다 (DB %s, 명세 %s). 중복 판정이 달라질 수 있습니다.",
@@ -349,35 +321,36 @@ class Repository:
         """테이블·컬럼 설명(COMMENT)을 명세에 맞춘다 (메타데이터만 바뀌어 즉시 끝난다)."""
         t = spec.table
         title = f"{spec.title} ({spec.path})"
-        cur.execute("SELECT coalesce(obj_description(to_regclass(quote_ident(%s)), 'pg_class'), '')", (t,))
-        if cur.fetchone()[0] != title:
-            cur.execute(f"COMMENT ON TABLE \"{t}\" IS '{_q(title)}'")
+        cur.execute("SELECT table_comment FROM information_schema.tables WHERE table_schema = DATABASE() "
+                    "AND table_name = %s", (t,))
+        row = cur.fetchone()
+        if row is not None and row[0] != title:
+            cur.execute(f"ALTER TABLE `{t}` COMMENT = '{_q(title)}'")
         info = self._column_info(cur, t)
-        for c in _columns(spec):
-            old = info.get(c.name)
-            if old and old[2] != c.comment:
-                cur.execute(f"COMMENT ON COLUMN \"{t}\".\"{c.name}\" IS '{_q(c.comment)}'")
+        stale = [c for c in _columns(spec) if c.name in info and info[c.name][2] != c.comment]
+        if stale:
+            parts = ", ".join(f"MODIFY COLUMN {c.sql}" for c in stale)
+            try:
+                cur.execute(f"ALTER TABLE `{t}` {parts}, ALGORITHM=INSTANT")
+            except DbError:
+                cur.execute(f"ALTER TABLE `{t}` {parts}")
 
     @staticmethod
     def _sync_index(cur, spec: ApiSpec):
         """보조 인덱스: 같은 컬럼 구성의 인덱스가 다른 이름이면 이름만 바꾸고, 없으면 만든다."""
         name, cols = _secondary_index(spec)
-        cur.execute("SELECT c.relname, array_agg(a.attname ORDER BY k.ord) FROM pg_index i "
-                    "JOIN pg_class c ON c.oid = i.indexrelid "
-                    "JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true "
-                    "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
-                    "WHERE i.indrelid = to_regclass(quote_ident(%s)) AND NOT i.indisprimary GROUP BY c.relname",
+        cur.execute("SELECT index_name, GROUP_CONCAT(column_name ORDER BY seq_in_index) FROM information_schema.statistics "
+                    "WHERE table_schema = DATABASE() AND table_name = %s AND index_name <> 'PRIMARY' GROUP BY index_name",
                     (spec.table,))
-        existing = {n: tuple(x.lower() for x in c) for n, c in cur.fetchall()}
+        existing = {n: tuple(x.lower() for x in c.split(",")) for n, c in cur.fetchall()}
         if name in existing:
             return
         same = [n for n, c in existing.items() if c == cols]
         if same:
-            cur.execute(f"ALTER INDEX \"{same[0]}\" RENAME TO \"{name}\"")
+            cur.execute(f"ALTER TABLE `{spec.table}` RENAME INDEX `{same[0]}` TO `{name}`")
             log.info("[%s] 인덱스 이름 변경: %s → %s", spec.table, same[0], name)
         else:
-            cur.execute(f"CREATE INDEX IF NOT EXISTS \"{name}\" ON \"{spec.table}\" "
-                        f"({', '.join(f'\"{c}\"' for c in cols)})")
+            cur.execute(f"ALTER TABLE `{spec.table}` ADD INDEX `{name}` ({', '.join(f'`{c}`' for c in cols)})")
             log.info("[%s] 보조 인덱스 추가: %s %s", spec.table, name, cols)
 
     # ── 저장 (commit 은 호출자가 묶어서) ──
@@ -386,11 +359,10 @@ class Repository:
             return
         sql = self._sql.get(spec.api_id)
         if sql is None:
-            sql = self._sql[spec.api_id] = build_upsert(spec)
-        step = max(1, min(CHUNK_ROWS, _MAX_PARAMS // len(spec.columns)))
+            sql = self._sql[spec.api_id] = build_upsert(spec, self._alias)
         with self.conn.cursor() as cur:
-            for i in range(0, len(rows), step):
-                chunk = _dedupe(spec, rows[i:i + step])
+            for i in range(0, len(rows), CHUNK_ROWS):
+                chunk = rows[i:i + CHUNK_ROWS]
                 cur.execute(sql.statement(len(chunk)), [v for r in chunk for v in r])
 
     def delete_dates(self, spec: ApiSpec, dates: Iterable[date]):
@@ -399,7 +371,7 @@ class Repository:
         if not ds:
             return
         with self.conn.cursor() as cur:
-            cur.execute(f"DELETE FROM \"{spec.table}\" WHERE \"{spec.date_column}\" = ANY(%s)", (ds,))
+            cur.execute(f"DELETE FROM `{spec.table}` WHERE `{spec.date_column}` IN ({', '.join(['%s'] * len(ds))})", ds)
 
     # ── 조회 ──
     def done_dates(self, specs: Iterable[ApiSpec], start: date, end: date) -> dict[str, set[date]]:
@@ -415,15 +387,15 @@ class Repository:
                 d = spec.date_column
                 where, args = _scope_sql(spec)
                 if spec.keep_latest:
-                    cur.execute(f"SELECT MAX(\"{d}\") FROM \"{spec.table}\" WHERE true{where}", args)
+                    cur.execute(f"SELECT MAX(`{d}`) FROM `{spec.table}` WHERE 1=1{where}", args)
                     last = cur.fetchone()[0]
                     if last is not None and last >= start:
                         found.update(start + timedelta(i) for i in range((min(last, end) - start).days + 1))
-                else:  # 기본키 앞부분(기준일) 인덱스로 날짜만 읽는다
-                    cur.execute(f"SELECT DISTINCT \"{d}\" FROM \"{spec.table}\" WHERE \"{d}\" BETWEEN %s AND %s{where}",
+                else:  # 기본키 앞부분(기준일)으로 날짜만 읽는다
+                    cur.execute(f"SELECT `{d}` FROM `{spec.table}` WHERE `{d}` BETWEEN %s AND %s{where} GROUP BY `{d}`",
                                 (start, end, *args))
                     found.update(r[0] for r in cur.fetchall())
-        self.conn.commit()  # 읽기 트랜잭션을 닫아 둔다 (idle in transaction 방지)
+        self.conn.commit()  # REPEATABLE READ 스냅샷을 닫아 둔다(이후 읽기가 최신 데이터를 보도록)
         return out
 
     def table_stats(self, specs: Iterable[ApiSpec]) -> list[tuple[ApiSpec, int, date | None, date | None, int]]:
@@ -437,8 +409,8 @@ class Repository:
                     continue
                 d = spec.date_column
                 where, args = _scope_sql(spec)
-                cur.execute(f"SELECT COUNT(*), MIN(\"{d}\"), MAX(\"{d}\"), COUNT(DISTINCT \"{d}\") "
-                            f"FROM \"{spec.table}\" WHERE true{where}", args)
+                cur.execute(f"SELECT COUNT(*), MIN(`{d}`), MAX(`{d}`), COUNT(DISTINCT `{d}`) FROM `{spec.table}` WHERE 1=1{where}",
+                            args)
                 n, lo, hi, days = cur.fetchone()
                 result.append((spec, n, lo, hi, days))
         self.conn.commit()

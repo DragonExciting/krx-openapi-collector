@@ -1,5 +1,5 @@
 """
-KRX Open API → PostgreSQL 수집기 진입점 (run.bat 또는 python app.py).
+KRX Open API → MySQL 수집기 진입점 (run.bat 또는 python app.py).
 """
 import logging
 from logging.handlers import RotatingFileHandler

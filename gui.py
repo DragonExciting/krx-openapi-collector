@@ -1,5 +1,5 @@
 """
-KRX Open API → PostgreSQL 수집기 화면 (tkinter).
+KRX Open API → MySQL 수집기 화면 (tkinter).
 
 UI 스레드는 위젯만 다룬다. 수집은 CollectJob 이 별도 스레드들에서 수행하고, 진행 상황·로그는 이벤트 큐로 받아
 after() 폴링으로 반영한다 (tkinter 위젯은 다른 스레드에서 건드리면 안 된다).
@@ -90,7 +90,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("KRX Open API → PostgreSQL 수집기")
+        self.title("KRX Open API → MySQL 수집기")
         self._scale = self.winfo_fpixels("1i") / 96.0
         self.geometry(f"{int(1140 * self._scale)}x{int(880 * self._scale)}")
         self.minsize(int(980 * self._scale), int(700 * self._scale))
@@ -135,7 +135,7 @@ class App(tk.Tk):
                         ).grid(row=0, column=10, sticky="w")
 
         self.v_host, self.v_port, self.v_user, self.v_pw, self.v_db = (tk.StringVar() for _ in range(5))
-        ttk.Label(f, text="PostgreSQL").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Label(f, text="MySQL").grid(row=1, column=0, sticky="w", pady=(4, 0))
         col = 1
         for label, var, width, show in (("호스트", self.v_host, 14, ""), ("포트", self.v_port, 6, ""),
                                         ("사용자", self.v_user, 10, ""), ("비밀번호", self.v_pw, 10, "●"),
@@ -261,7 +261,7 @@ class App(tk.Tk):
         self._update_estimate()
 
     def _db_cfg(self) -> DbConfig:
-        return DbConfig(host=self.v_host.get().strip() or "localhost", port=int(self.v_port.get() or 5432),
+        return DbConfig(host=self.v_host.get().strip() or "localhost", port=int(self.v_port.get() or 3306),
                         user=self.v_user.get().strip(), password=self.v_pw.get(), database=self.v_db.get().strip())
 
     def _selected(self) -> list[str]:
@@ -425,12 +425,12 @@ class App(tk.Tk):
                 version = ensure_database(cfg)
                 Repository(cfg).open().close()
             except Exception as e:
-                log.error("PostgreSQL 연결 실패: %s", e)
+                log.error("MySQL 연결 실패: %s", e)
                 self.events.put(lambda e=e: messagebox.showerror("연결 테스트", f"연결 실패\n{e}", parent=self))
                 return
-            log.info("PostgreSQL 연결 성공: 버전 %s, DB `%s`", version, cfg.database)
+            log.info("MySQL 연결 성공: 버전 %s, DB `%s`", version, cfg.database)
             self.events.put(lambda: messagebox.showinfo(
-                "연결 테스트", f"연결 성공\nPostgreSQL {version}\nDB: {cfg.database}", parent=self))
+                "연결 테스트", f"연결 성공\nMySQL {version}\nDB: {cfg.database}", parent=self))
 
         threading.Thread(target=work, name="db-test", daemon=True).start()
 
