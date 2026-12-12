@@ -54,6 +54,7 @@ run.bat            # 콘솔 창 없이 실행 (pythonw)
 | 파일 | 역할 |
 |---|---|
 | `app.py` | Entry point: logging 설정, GUI 실행 |
+| `batch.py`, `scripts/run_daily.ps1` | 일일 배치 (GUI 없이 수집·검증, 스케줄러용 래퍼) |
 | `specs.py` | API 명세(`ApiSpec`/`FieldSpec`), KRX 필드 → DB 테이블·컬럼 매핑, 타입·자릿수, 응답 → tuple 변환기 |
 | `client.py` | HTTP client: thread별 Session(keep-alive), 공유 RateLimiter, 연결 오류·5xx·429 재시도, 401 구분 |
 | `db.py` | 테이블 생성, 스키마 동기화, 구 테이블명 이전, batch upsert, 적재 완료 날짜 조회 |
@@ -85,6 +86,31 @@ UI thread ─▶ Job coordinator ─▶ HTTP workers ×N (공유 작업 목록) 
 | 401 | 해당 API의 남은 날짜는 호출하지 않는다 |
 | 재시도 | 연결 오류·timeout·5xx·429는 최대 3회, 1→2→4초 backoff로 재시도한다. 429·503은 `Retry-After`를 우선하고, 재시도도 RateLimiter를 따른다 |
 | 자동 중지 | 재시도 후에도 429가 계속될 때, 20건 연속 실패할 때, DB 연결이 끊겼을 때 전체를 멈추고 사유를 알린다 |
+
+## Daily Batch
+
+GUI 없이 `batch.py`로 수집한다. 설정·인증정보는 GUI가 저장한 `settings.json`을 같이 쓰므로, **GUI에서 저장한 Windows 계정으로 실행**해야 한다(DPAPI).
+
+```powershell
+scripts\run_daily.bat                          # 어제까지 최근 7일 중 빠진 영업일
+scripts\run_daily.bat -BaseDate 20261211       # 기준일 하루
+scripts\run_daily.bat -StartDate 20261201 -EndDate 20261211   # 기간 백필
+```
+
+- 주말 제외, 휴장일은 KOSPI 지수 API 1회 호출로 판정해 나머지 API를 호출하지 않는다. 공개 전 날짜도 건너뛰고 다음 실행에서 다시 본다.
+- 이미 적재한 날짜는 건너뛰고 upsert하므로 재실행해도 결과가 같다. 하루 단위 실패는 60초 뒤 2회 재시도한다.
+- 수집 후 영업일 × 일별 API마다 행이 있는지 검증한다.
+- 중복 실행은 named mutex로 막는다. 로그는 `logs/batch/krx_batch_YYYYMMDD.log`(90일 보관).
+- 종료 코드: 0 성공, 1 실패, 2 인자 오류.
+
+작업 스케줄러 등록(매일 09:00, 놓친 실행은 PC가 켜지면 실행):
+
+```powershell
+$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<repo>\scripts\run_daily.ps1"' -WorkingDirectory '<repo>'
+$t = New-ScheduledTaskTrigger -Daily -At 09:00
+$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+Register-ScheduledTask -TaskPath '\KRX\' -TaskName 'DailyBatch' -Action $a -Trigger $t -Settings $s
+```
 
 ## Database Schema
 
